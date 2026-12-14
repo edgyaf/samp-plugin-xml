@@ -1,0 +1,85 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (xml.so)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install 32-bit toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-multilib
+
+      - name: Build
+        working-directory: src
+        run: make
+
+      - name: Check binary
+        working-directory: src
+        run: file xml.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xml-linux
+          path: src/xml.so
+          if-no-files-found: error
+
+  windows:
+    name: Windows (xml.dll)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC (x86)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Build
+        working-directory: src
+        shell: cmd
+        run: >
+          cl /nologo /O2 /MT /LD /EHsc
+          /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL /DPLUGIN_EXPORTS /D_CRT_SECURE_NO_DEPRECATE
+          /ISDK/amx
+          SDK\amxplugin.cpp SDK\amx\getch.c tinyxpath\*.cpp plugin.cpp
+          /link /DEF:plugin.def /OUT:xml.dll
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xml-windows
+          path: src/xml.dll
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/xml.so
+            dist/xml.dll
+          generate_release_notes: true
