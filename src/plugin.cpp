@@ -4,8 +4,9 @@
 #include "tinyxpath/tinyxml.h"
 #include "tinyxpath/xpath_static.h"
 
-#include <malloc.h> 
+#include <malloc.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef void (*logprintf_t)(const char *format, ...);
 logprintf_t logprintf;
@@ -15,13 +16,61 @@ extern void *pAMXFunctions;
 const char *CompletePath(const char path[], const char prefix[]) {
 	static char full_path[FILENAME_MAX];
 
+	if (path == NULL)
+		path = "";
+
 	while (*path == '.' || *path == '\\' || *path == '/')
 		path++;
 
-	strncpy(full_path, prefix, FILENAME_MAX);
-	strncat(full_path, path, FILENAME_MAX);
+	// strncat's limit is the number of characters to append, not the buffer
+	// size, so compute the space left explicitly to avoid an overflow.
+	full_path[0] = '\0';
+	strncat(full_path, prefix, FILENAME_MAX - 1);
+	strncat(full_path, path, FILENAME_MAX - 1 - strlen(full_path));
 	return full_path;
 }
+
+namespace {
+
+	// Script handles are raw pointers. A handle of 0 (e.g. a failed lookup)
+	// must never be dereferenced.
+	inline TiXmlNode *ToNode(cell handle) {
+		return (TiXmlNode*)handle;
+	}
+
+	inline TiXmlElement *ToElement(cell handle) {
+		TiXmlNode *node = ToNode(handle);
+		return node != NULL ? node->ToElement() : NULL;
+	}
+
+	inline TiXmlDocument *ToDocument(cell handle) {
+		TiXmlNode *node = ToNode(handle);
+		return node != NULL ? node->ToDocument() : NULL;
+	}
+
+	// amx_StrParam yields NULL for an empty string, and TinyXML calls strlen()
+	// on whatever it gets, so NULL must be turned into "" before passing it on.
+	inline const char *OrEmpty(const char *str) {
+		return str != NULL ? str : "";
+	}
+
+	// Copies str (NULL counts as "") into a script array of maxlen cells.
+	void SetAmxString(AMX *amx, cell param, const char *str, cell maxlen) {
+		if (maxlen <= 0)
+			return;
+
+		cell *addr = NULL;
+		if (amx_GetAddr(amx, param, &addr) != AMX_ERR_NONE || addr == NULL)
+			return;
+
+		if (str == NULL) {
+			addr[0] = 0;
+			return;
+		}
+		amx_SetString(addr, str, 0, 0, (size_t)maxlen);
+	}
+
+} // namespace
 
 namespace natives {
 
@@ -35,7 +84,7 @@ namespace natives {
 		amx_StrParam(amx, params[3], encoding);
 
 		TiXmlDocument *doc = new TiXmlDocument(CompletePath(filename, "scriptfiles/"));
-		TiXmlDeclaration *decl = new TiXmlDeclaration(version, encoding, "");
+		TiXmlDeclaration *decl = new TiXmlDeclaration(OrEmpty(version), OrEmpty(encoding), "");
 		doc->LinkEndChild(decl);
 		return (cell)doc;
 	}
@@ -45,14 +94,19 @@ namespace natives {
 		char *filename;
 		amx_StrParam(amx, params[1], filename);
 
+		if (filename == NULL) {
+			logprintf("XML Error: XML_LoadDocument called with an empty filename");
+			return 0;
+		}
+
 		TiXmlDocument *doc = new TiXmlDocument;
 		doc->LoadFile(CompletePath(filename, "scriptfiles/"));
 
 		if (doc->Error()) {
-			logprintf("XML Error %d: %s (line: %d, col: %d)", 
+			logprintf("XML Error %d: %s (line: %d, col: %d)",
 					doc->ErrorId(), doc->ErrorDesc(), doc->ErrorRow(), doc->ErrorCol());
 		}
-		return (cell)doc; 
+		return (cell)doc;
 	}
 
 	// native bool:XML_SaveDocument(XMLNode:doc, const filename[] = "");
@@ -60,17 +114,27 @@ namespace natives {
 		char *filename;
 		amx_StrParam(amx, params[2], filename);
 
+		// Casting a non-document node to TiXmlDocument and saving it is
+		// undefined behaviour, so only accept real documents.
+		TiXmlDocument *doc = ToDocument(params[1]);
+		if (doc == NULL)
+			return 0;
+
 		if (filename == NULL) {
-			return (cell)((TiXmlDocument*)params[1])->SaveFile();
+			return (cell)doc->SaveFile();
 		}
 		else {
-			return (cell)((TiXmlDocument*)params[1])->SaveFile(filename);
+			return (cell)doc->SaveFile(filename);
 		}
 	}
 
 	// native XML_UnloadDocument(XMLNode:doc);
 	cell AMX_NATIVE_CALL XML_UnloadDocument(AMX *amx, cell params[]) {
-		delete (TiXmlDocument*)params[1];
+		// Deleting a node that still has a parent would leave a dangling
+		// pointer in that parent, so only delete real (root) documents.
+		TiXmlDocument *doc = ToDocument(params[1]);
+		if (doc != NULL)
+			delete doc;
 		return 0;
 	}
 
@@ -79,36 +143,52 @@ namespace natives {
 		char *value;
 		amx_StrParam(amx, params[2], value);
 
-		TiXmlNode *child, *parent = (TiXmlNode*)params[1];
+		TiXmlNode *parent = ToNode(params[1]);
+		if (parent == NULL)
+			return 0;
+
+		TiXmlNode *child;
 		switch (params[3]) {
 			case TiXmlNode::ELEMENT:
-				child = new TiXmlElement(value);
+				child = new TiXmlElement(OrEmpty(value));
 				break;
 			case TiXmlNode::COMMENT:
-				child = new TiXmlComment(value);
+				child = new TiXmlComment(OrEmpty(value));
 				break;
 			case TiXmlNode::TEXT:
-				child = new TiXmlText(value);
+				child = new TiXmlText(OrEmpty(value));
 				break;
 			default:
-				child = new TiXmlElement(value);
+				child = new TiXmlElement(OrEmpty(value));
 				break;
 		}
-		parent->LinkEndChild(child);
-		return (cell)child;
+		// LinkEndChild deletes the child and returns NULL if it refuses it.
+		return (cell)parent->LinkEndChild(child);
 	}
 
 	// native bool:XML_RemoveChild(XMLNode:parent, XMLNode:child);
 	cell AMX_NATIVE_CALL XML_RemoveChild(AMX *amx, cell params[]) {
-		TiXmlNode *parent = (TiXmlNode*)params[1];
-		TiXmlNode *child  = (TiXmlNode*)params[2];
+		TiXmlNode *parent = ToNode(params[1]);
+		TiXmlNode *child  = ToNode(params[2]);
+		if (parent == NULL || child == NULL || child->Parent() != parent)
+			return 0;
 		return (cell)parent->RemoveChild(child);
 	}
 
 	// native XML_DestroyNode(XMLNode:node);
 	cell AMX_NATIVE_CALL XML_DestroyNode(AMX *amx, cell params[]) {
-		TiXmlNode *node = (TiXmlNode*)params[1];
-		delete node;
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return 0;
+
+		// A plain delete would leave the parent pointing at freed memory and
+		// crash on the next traversal or save. Unlink it from the parent first
+		// (RemoveChild also deletes it).
+		TiXmlNode *parent = node->Parent();
+		if (parent != NULL)
+			parent->RemoveChild(node);
+		else
+			delete node;
 		return 0;
 	}
 
@@ -117,7 +197,10 @@ namespace natives {
 		char *value;
 		amx_StrParam(amx, params[2], value);
 
-		TiXmlNode *node = (TiXmlNode*)params[1];
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return 0;
+
 		if (value != NULL) {
 			// Find by value
 			return (cell)node->FirstChild(value);
@@ -127,19 +210,22 @@ namespace natives {
 		}
 	}
 
-	// native XMLNode:XML_GetLastChild(XMLNode:node, const value[] = "");	
+	// native XMLNode:XML_GetLastChild(XMLNode:node, const value[] = "");
 	cell AMX_NATIVE_CALL XML_GetLastChild(AMX *amx, cell params[]) {
 		char *value;
 		amx_StrParam(amx, params[2], value);
 
-		TiXmlNode *node = (TiXmlNode*)params[1];
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return 0;
+
 		if (value != NULL) {
 			// Find by value
 			return (cell)node->LastChild(value);
 		}
 		else {
 			return (cell)node->LastChild();
-		}		
+		}
 	}
 
 	// native XMLNode:XML_GetNextSibling(XMLNode:node, const value[] = "");
@@ -147,8 +233,11 @@ namespace natives {
 		char *value;
 		amx_StrParam(amx, params[2], value);
 
-		TiXmlNode *node = (TiXmlNode*)params[1];
-		if (value != 0) {
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return 0;
+
+		if (value != NULL) {
 			return (cell)node->NextSibling(value);
 		}
 		else {
@@ -161,8 +250,11 @@ namespace natives {
 		char *value;
 		amx_StrParam(amx, params[2], value);
 
-		TiXmlNode *node = (TiXmlNode*)params[1];
-		if (value != 0) {
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return 0;
+
+		if (value != NULL) {
 			return (cell)node->PreviousSibling(value);
 		}
 		else {
@@ -172,14 +264,16 @@ namespace natives {
 
 	// native XMLNode:XML_GetParent(XMLNode:node);
 	cell AMX_NATIVE_CALL XML_GetParent(AMX *amx, cell params[]) {
-		return (cell)(((TiXmlNode*)params[1])->Parent());
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return 0;
+		return (cell)node->Parent();
 	}
 
 	// native XML_GetValue(XMLNode:node, value[], maxlen = sizeof(value));
 	cell AMX_NATIVE_CALL XML_GetValue(AMX *amx, cell params[]) {
-		cell *addr;
-		amx_GetAddr(amx, params[2], &addr);
-		amx_SetString(addr, ((TiXmlNode*)params[1])->Value(), 0, 0, (int)params[3]);
+		TiXmlNode *node = ToNode(params[1]);
+		SetAmxString(amx, params[2], node != NULL ? node->Value() : NULL, params[3]);
 		return 0;
 	}
 
@@ -188,25 +282,33 @@ namespace natives {
 		char *value;
 		amx_StrParam(amx, params[2], value);
 
-		TiXmlNode *node = (TiXmlNode*)params[1];
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return 0;
+
 		if (node->Type() == TiXmlNode::DOCUMENT) {
 			node->SetValue(CompletePath(value, "scriptfiles/"));
 		}
 		else {
-			node->SetValue(value);
+			node->SetValue(OrEmpty(value));
 		}
 		return 0;
 	}
 
-	// native XML_GetAttribute(XMLNode:element, const name[], value[], maxlen = sizeof(value));
+	// native bool:XML_GetAttribute(XMLNode:element, const name[], value[], maxlen = sizeof(value));
 	cell AMX_NATIVE_CALL XML_GetAttribute(AMX *amx, cell params[]) {
 		char *name;
 		amx_StrParam(amx, params[2], name);
 
-		cell *addr;
-		amx_GetAddr(amx, params[3], &addr);
-		amx_SetString(addr, ((TiXmlNode*)params[1])->ToElement()->Attribute(name), 0, 0, params[4]);	
-		return 0;
+		// The node may be 0, may not be an element (text, comment, document),
+		// the name may be empty, or the attribute may simply not exist.
+		const char *value = NULL;
+		TiXmlElement *element = ToElement(params[1]);
+		if (element != NULL && name != NULL)
+			value = element->Attribute(name);
+
+		SetAmxString(amx, params[3], value, params[4]);
+		return value != NULL;
 	}
 
 	// native XML_SetAttribute(XMLNode:element, const name[], const value[]);
@@ -215,7 +317,11 @@ namespace natives {
 		amx_StrParam(amx, params[2], name);
 		amx_StrParam(amx, params[3], value);
 
-		((TiXmlNode*)params[1])->ToElement()->SetAttribute(name, value);
+		TiXmlElement *element = ToElement(params[1]);
+		if (element == NULL || name == NULL)
+			return 0;
+
+		element->SetAttribute(name, OrEmpty(value));
 		return 0;
 	}
 
@@ -224,34 +330,74 @@ namespace natives {
 		char *name;
 		amx_StrParam(amx, params[2], name);
 
-		((TiXmlNode*)params[1])->ToElement()->RemoveAttribute(name);	
+		TiXmlElement *element = ToElement(params[1]);
+		if (element == NULL || name == NULL)
+			return 0;
+
+		element->RemoveAttribute(name);
 		return 0;
 	}
 
 	// native e_XML_NODE_TYPE:XML_GetNodeType(XMLNode:node);
 	cell AMX_NATIVE_CALL XML_GetNodeType(AMX *amx, cell params[]) {
-		return (cell)((TiXmlNode*)params[1])->Type();
+		TiXmlNode *node = ToNode(params[1]);
+		if (node == NULL)
+			return -1;
+		return (cell)node->Type();
 	}
+
+	// The XPath functions below also catch any exception, since letting one
+	// escape into the server would terminate it.
 
 	// native XML_GetXPathInt(XMLNode:root, const xpath[]);
 	cell AMX_NATIVE_CALL XML_GetXPathInt(AMX *amx, cell params[]) {
 		char *xpath;
 		amx_StrParam(amx, params[2], xpath);
-		return (cell)i_xpath_int((TiXmlNode*)params[1], xpath);
+
+		TiXmlNode *root = ToNode(params[1]);
+		if (root == NULL || xpath == NULL)
+			return 0;
+
+		try {
+			return (cell)i_xpath_int(root, xpath);
+		}
+		catch (...) {
+			return 0;
+		}
 	}
 
 	// native bool:XML_GetXPathBool(XMLNode:root, const xpath[]);
 	cell AMX_NATIVE_CALL XML_GetXPathBool(AMX *amx, cell params[]) {
 		char *xpath;
 		amx_StrParam(amx, params[2], xpath);
-		return (cell)o_xpath_bool((TiXmlNode*)params[1], xpath);
+
+		TiXmlNode *root = ToNode(params[1]);
+		if (root == NULL || xpath == NULL)
+			return 0;
+
+		try {
+			return (cell)o_xpath_bool(root, xpath);
+		}
+		catch (...) {
+			return 0;
+		}
 	}
 
 	// native Float:XML_GetXPathFloat(XMLNode:root, const xpath[]);
 	cell AMX_NATIVE_CALL XML_GetXPathFloat(AMX *amx, cell params[]) {
 		char *xpath;
 		amx_StrParam(amx, params[2], xpath);
-        float result = d_xpath_double((TiXmlNode*)params[1], xpath);
+
+		float result = 0.0f;
+		TiXmlNode *root = ToNode(params[1]);
+		if (root != NULL && xpath != NULL) {
+			try {
+				result = (float)d_xpath_double(root, xpath);
+			}
+			catch (...) {
+				result = 0.0f;
+			}
+		}
 		return amx_ftoc(result);
 	}
 
@@ -260,12 +406,21 @@ namespace natives {
 		char *xpath;
 		amx_StrParam(amx, params[2], xpath);
 
-		TiXmlNode *node = (TiXmlNode*)params[1];
-		const char *result = S_xpath_string(node, xpath).c_str();
+		TiXmlNode *root = ToNode(params[1]);
+		if (root == NULL || xpath == NULL) {
+			SetAmxString(amx, params[3], NULL, params[4]);
+			return 0;
+		}
 
-		cell *addr;
-		amx_GetAddr(amx, params[3], &addr);
-		amx_SetString(addr, result, 0, 0, (int)params[4]);
+		try {
+			// Keep the string alive while it is copied: taking c_str() of the
+			// temporary returned by S_xpath_string left a dangling pointer.
+			TIXML_STRING result = S_xpath_string(root, xpath);
+			SetAmxString(amx, params[3], result.c_str(), params[4]);
+		}
+		catch (...) {
+			SetAmxString(amx, params[3], NULL, params[4]);
+		}
 		return 0;
 	}
 
@@ -273,7 +428,17 @@ namespace natives {
 	cell AMX_NATIVE_CALL XML_GetXPathNode(AMX *amx, cell params[]) {
 		char *xpath;
 		amx_StrParam(amx, params[2], xpath);
-		return (cell)XNp_xpath_node((TiXmlNode*)params[1], xpath);
+
+		TiXmlNode *root = ToNode(params[1]);
+		if (root == NULL || xpath == NULL)
+			return 0;
+
+		try {
+			return (cell)XNp_xpath_node(root, xpath);
+		}
+		catch (...) {
+			return 0;
+		}
 	}
 
 	static const AMX_NATIVE_INFO all[] = {

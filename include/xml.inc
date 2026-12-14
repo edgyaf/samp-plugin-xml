@@ -207,10 +207,13 @@ native XML_SetValue(XMLNode:node, const value[]);
  * @param value   Attribute value will be copied here.
  * @param maxlen  Maximum value length.
  *
+ * @return true if the attribute was found. Otherwise false, and value is set
+ *         to an empty string (also for an invalid node or a non-element node).
+ *
  * @see XML_SetAttribute
  * @see XML_RemoveAttribute
  */
-native XML_GetAttribute(XMLNode:element, const name[], value[], maxlen = sizeof(value));
+native bool:XML_GetAttribute(XMLNode:element, const name[], value[], maxlen = sizeof(value));
 
 /**
  * Sets element attribute value.
@@ -240,7 +243,7 @@ native XML_RemoveAttribute(XMLNode:element, const name[]);
  *
  * @param node The node.
  *
- * @returns The type of the specified node.
+ * @returns The type of the specified node, or -1 if node is 0.
  */
 native e_XML_NODE_TYPE:XML_GetNodeType(XMLNode:node);
 
